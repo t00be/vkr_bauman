@@ -1,0 +1,20 @@
+model:
+  provider: custom
+  default: incident-analysis
+  base_url: http://llm-gateway:4000/v1
+
+agent:
+  max_turns: 8
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+
+platform_toolsets:
+  api_server: [mcp-airflow]
+  cli: []
+
+mcp_servers:
+  airflow:
+    command: /opt/hermes/.venv/bin/python
+    args: [/opt/vkr/airflow_log.py]
