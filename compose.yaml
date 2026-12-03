@@ -1,0 +1,148 @@
+name: vkr-mvp
+configs:
+  telegram_xray:
+    content: |
+      {
+        "log": {"loglevel": "warning", "access": "none"},
+        "inbounds": [{"listen": "0.0.0.0", "port": 8080, "protocol": "http"}],
+        "outbounds": [
+          {"tag": "blocked", "protocol": "blackhole"},
+          {"tag": "vpn", "protocol": "vless",
+           "settings": {"vnext": [{"address": "exit.goodday.dev", "port": 443, "users": [{"id": "${VLESS_UUID:?set VLESS_UUID in .env}", "encryption": "none"}]}]},
+           "streamSettings": {"network": "ws", "security": "tls", "tlsSettings": {"serverName": "exit.goodday.dev"},
+                              "wsSettings": {"host": "exit.goodday.dev", "path": "/ws-direct"}}}
+        ],
+        "routing": {"rules": [{"type": "field", "domain": ["full:api.telegram.org"], "port": 443, "outboundTag": "vpn"}]}
+      }
+services:
+  hermes:
+    image: nousresearch/hermes-agent@sha256:3e9fe4c6ef36490f43aa0d0d80f9df64e9c92a576eee3042f1a97c8813c05355
+    command: ["gateway", "run"]
+    restart: unless-stopped
+    depends_on:
+      llm-gateway:
+        condition: service_healthy
+    environment:
+      OPENAI_BASE_URL: http://llm-gateway:4000/v1
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY}
+      API_SERVER_ENABLED: "true"
+      API_SERVER_HOST: 0.0.0.0
+      API_SERVER_KEY: ${HERMES_API_KEY:?set HERMES_API_KEY in .env}
+    volumes:
+      - ./state/hermes:/opt/data
+      - ./hermes/config.yaml:/opt/data/config.yaml:ro
+      - ./hermes/SOUL.md:/opt/data/SOUL.md:ro
+      - ./hermes/airflow_log.py:/opt/vkr/airflow_log.py:ro
+      - ./dags/attempt_evidence.py:/opt/vkr/attempt_evidence.py:ro
+      - ./hermes/skills/airflow-incident:/opt/data/skills/airflow-incident:ro
+      - ./state/airflow/logs:/airflow-logs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8642/health', timeout=4)"]
+      interval: 20s
+      timeout: 6s
+      retries: 6
+      start_period: 90s
+  telegram-proxy:
+    image: ghcr.io/xtls/xray-core@sha256:9812e382e229e9ed63fd179bf1a4e3fe244c12ff3ae4fd8128745d79c87575ab
+    command: ["run", "-config", "/telegram-xray.json"]
+    restart: unless-stopped
+    configs:
+      - source: telegram_xray
+        target: /telegram-xray.json
+    volumes:
+      - ./state/xray/config:/usr/local/etc/xray
+      - ./state/xray/logs:/var/log/xray
+  llm-gateway:
+    image: ghcr.io/berriai/litellm@sha256:ef798594ca3db8d81bad2e1439f536f49b71fe095ee9f20416f5e149b4e22035
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  postgres:
+    image: postgres:17.6
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: airflow
+    volumes:
+      - ./state/postgres:/var/lib/postgresql/data
+      - ./bootstrap:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d airflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+  migrate:
+    image: apache/airflow:2.10.5
+    entrypoint: ["/bin/bash","-ec"]
+    command:
+      - "alembic -c /app/alembic.ini -n source_db upgrade head && alembic -c /app/alembic.ini upgrade head && python /app/samples/seed_pos.py"
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./migrations:/app/migrations:ro
+      - ./samples:/app/samples:ro
+      - ./alembic.ini:/app/alembic.ini:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+  airflow:
+    image: apache/airflow:2.10.5
+    command: standalone
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18080:8080"
+    environment:
+      AIRFLOW_HOME: /opt/airflow/state
+      HERMES_API_KEY: ${HERMES_API_KEY}
+      TELEGRAM_PROXY_URL: http://telegram-proxy:8080
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      LLM_GATEWAY_URL: http://llm-gateway:4000/v1
+      LLM_GATEWAY_KEY: ${LITELLM_MASTER_KEY}
+      LLM_INCIDENT_MODEL: incident-analysis
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://postgres:${DB_PASSWORD}@postgres/airflow
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "3"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__AUTHENTICATE: "false"
+      AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+      PGPASSWORD: ${DB_PASSWORD}
+    volumes:
+      - ./state/airflow:/opt/airflow/state
+      - ./state/airflow/logs:/opt/airflow/logs
+      - ./airflow_webserver_config.py:/opt/airflow/state/webserver_config.py:ro
+      - ./dags:/opt/airflow/dags:ro
+      - ./hermes/skills/airflow-incident/SKILL.md:/opt/airflow/airflow-incident.md:ro
+      - ./samples:/opt/airflow/samples:ro
+      - ./S2T_DDS_sales.sql:/opt/airflow/check.sql:ro
+  streamlit:
+    build: ./streamlit
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18501:8501"
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+      AIRFLOW_API_URL: http://airflow:8080
+      AIRFLOW_ADMIN_PASSWORD_FILE: /airflow-state/airflow/standalone_admin_password.txt
+    volumes:
+      - ./state:/airflow-state:ro

@@ -1,0 +1,9 @@
+# Direct runtime dependencies verified in apache/airflow:2.10.5
+apache-airflow==2.10.5
+alembic==1.14.1
+SQLAlchemy==1.4.54
+psycopg2-binary==2.9.10
+pendulum==3.0.0
+requests==2.32.3
+
+# Hermes and its MCP SDK (mcp==2.3.0) are supplied by the separate Hermes image pinned in compose.yaml.
